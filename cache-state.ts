@@ -20,7 +20,7 @@ export interface CacheState {
 	replied: boolean;
 }
 
-export function cacheState(model: Model<Api>, entries: SessionEntry[]): CacheState {
+export function cacheState(model: Model<Api>, entries: SessionEntry[], retention = process.env.PI_CACHE_RETENTION ?? "short"): CacheState {
 	let refreshedAt: number | undefined;
 	let reported: "short" | "long" | undefined;
 	let replied = false;
@@ -39,13 +39,13 @@ export function cacheState(model: Model<Api>, entries: SessionEntry[]): CacheSta
 			refreshedAt = Math.max(refreshedAt, Date.parse(entry.timestamp));
 		}
 	}
-	const declared = model.promptCache?.[reported ?? (process.env.PI_CACHE_RETENTION === "long" ? "long" : "short")];
+	const declared = model.promptCache?.[reported ?? (retention === "long" ? "long" : "short")];
 	let lifetime: CacheState["lifetime"];
 	if (declared !== undefined) lifetime = { ms: declared * 1000, source: "declared by the model" };
 	else if (reported) lifetime = { ms: REPORTED_TIER_SECONDS[reported] * 1000, source: "reported by the provider" };
 	else if (hasExplicitPromptCache(model)) lifetime = { ms: OPENAI_MIN_LIFETIME_SECONDS * 1000, source: "OpenAI's minimum" };
 	else if (isKimiOnMoonshot(model)) {
-		const long = process.env.PI_CACHE_RETENTION === "long" && (model.compat as OpenAICompletionsCompat | undefined)?.supportsLongCacheRetention !== false;
+		const long = retention === "long" && (model.compat as OpenAICompletionsCompat | undefined)?.supportsLongCacheRetention !== false;
 		lifetime = { ms: KIMI_TTL_SECONDS[long ? "long" : "short"] * 1000, source: long ? "Kimi's 1-hour option" : "Kimi's default" };
 	}
 	const expiresAt = lifetime && refreshedAt !== undefined ? refreshedAt + lifetime.ms : undefined;

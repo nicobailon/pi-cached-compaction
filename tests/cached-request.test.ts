@@ -118,6 +118,15 @@ test("a field the provider keeps out of the cached prefix may differ only when n
 	assert.deepEqual(summaryPayload(rebuilt, { payload: withEffort, key: "input" }, undefined, toolChoice), { payload: rebuilt, sharedPrefix: false });
 });
 
+test("a changed reasoning effort fails the prefix check", () => {
+	const captured = { model: "local", reasoning_effort: "high", messages: [{ role: "user", content: "hi" }] };
+	const prefix = { payload: captured, key: "messages" };
+	const messages = [...captured.messages, { role: "user", content: "summarize" }];
+	const same = { ...captured, messages };
+	assert.deepEqual(summaryPayload(same, prefix, undefined, none), { payload: same, sharedPrefix: false });
+	assert.equal(reason(summaryPayload({ ...same, reasoning_effort: "low" }, prefix, undefined, none)), 'request field "reasoning_effort" differs');
+});
+
 test("a branch that no longer contains the captured transcript is rejected", () => {
 	assert.deepEqual(trailingMessages([entry("a", user("other branch", 5))], [user("fix the bug", 1)]), { reason: "its last message is no longer on this branch" });
 	const withSummary = [
