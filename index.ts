@@ -21,7 +21,8 @@ import {
 	type Payload,
 	type PrefixMismatch,
 } from "./cached-request.ts";
-import { autoCompactionEnabled, loadConfig } from "./config.ts";
+import { autoCompactionEnabled, loadConfig, modelConfig, modelKey, saveModelConfig } from "./config.ts";
+import { bindRetention, clearLegacyRetention, effectiveRetention } from "./retention.ts";
 import {
 	appendTrace,
 	comparison,
@@ -60,16 +61,14 @@ const BRIDGE_API = "claude-bridge";
 const FORK_REQUEST_HEADER = "x-claude-bridge-fork";
 const EXPIRY_LEAD_MS = 20_000;
 const WARNING_MS = 30_000;
-const RETENTION_MARKER = "PI_CACHED_COMPACTION_RETENTION";
-const INTERACTIVE_OWNER = Symbol.for("pi-cached-compaction.interactive-long-retention");
 
 // Only OpenAI keeps tool_choice out of the cached prefix; elsewhere changing it costs cache.
 function isOpenAiResponses(model: Model<Api>): boolean {
 	return model.provider === "openai" && model.api === "openai-responses";
 }
 
-function sharedPrefixKey(model: Model<Api>, cwd: string): string | undefined {
-	if (!hasExplicitPromptCache(model) || process.env.PI_CACHE_RETENTION !== "long") return undefined;
+function sharedPrefixKey(model: Model<Api>, cwd: string, retention: string): string | undefined {
+	if (!hasExplicitPromptCache(model) || retention !== "long") return undefined;
 	return `pi-${createHash("sha256").update(cwd).digest("hex").slice(0, 40)}`;
 }
 
@@ -77,22 +76,14 @@ function traceUsage(usage: Usage): TraceUsage {
 	return { input: usage.input, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, output: usage.output, cost: usage.cost.total };
 }
 
-function applyRetention(preferLong: boolean, interactive: boolean): void {
-	const current = process.env.PI_CACHE_RETENTION;
-	if (current !== undefined && process.env[RETENTION_MARKER] !== current) return;
-	const host = globalThis as Record<symbol, unknown>;
-	if (preferLong && interactive) {
-		process.env.PI_CACHE_RETENTION = process.env[RETENTION_MARKER] = "long";
-		host[INTERACTIVE_OWNER] = true;
-	} else if (interactive || !host[INTERACTIVE_OWNER]) {
-		delete process.env.PI_CACHE_RETENTION;
-		delete process.env[RETENTION_MARKER];
-		host[INTERACTIVE_OWNER] = false;
-	}
-}
-
 export default function cachedCompaction(pi: ExtensionAPI) {
-	const config = loadConfig();
+	clearLegacyRetention();
+	let config = loadConfig();
+	const enabled = (model: Model<Api> | undefined) => modelConfig(config, model).enabled;
+	let interactive = false;
+	let unbindRetention: (() => void) | undefined;
+	// Without injection, summaries and expiry checks must use Pi's normal tier too.
+	const retention = () => effectiveRetention(unbindRetention !== undefined && config.cacheRetention === "long", interactive);
 
 	let pendingTranscript: AgentMessage[] | undefined;
 	let captured: CapturedRequest | undefined;
@@ -146,7 +137,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	};
 
 	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
-		if (!config.compactBeforeExpiry) return;
+		if (!enabled(ctx.model) || !config.compactBeforeExpiry) return;
 		const secondsLeft = Math.ceil(remainingMs / 1000);
 		const contextTokens = ctx.getContextUsage()?.tokens ?? undefined;
 		const skip = (reason: string) => trace(ctx, { event: "expiry", action: "skip", reason, secondsLeft, contextTokens });
@@ -183,7 +174,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	const startTimer = (ctx: ExtensionContext, compactAtExpiry = true) => {
 		stopTimer(ctx);
-		const readExpiry = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch()).expiresAt : undefined);
+		if (!enabled(ctx.model)) return;
+		const readExpiry = () => (ctx.model ? cacheState(ctx.model, ctx.sessionManager.getBranch(), retention()).expiresAt : undefined);
 		const firstExpiry = readExpiry();
 		if (firstExpiry === undefined) return;
 		let expiresAt = firstExpiry;
@@ -211,14 +203,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		tick();
 	};
 
-	pi.on("context_with_system", (event) => {
-		pendingTranscript = [...event.messages];
+	pi.on("context_with_system", (event, ctx) => {
+		pendingTranscript = enabled(ctx.model) ? [...event.messages] : undefined;
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
-		if (!ctx.model || !isPlainObject(event.payload)) return;
-		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
+		if (!ctx.model || !enabled(ctx.model) || !isPlainObject(event.payload)) return;
+		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd, retention());
 		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
 		if (isKimiOnMoonshot(ctx.model)) payload = withKimiLongCache(payload);
 		if (transcript) captured = { transcript, payload, model: ctx.model, at: Date.now() };
@@ -227,15 +219,25 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
-		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now() };
+		if (enabled(ctx.model) && transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now() };
 	});
 	pi.on("session_start", (_event, ctx) => {
-		applyRetention(config.cacheRetention === "long", ctx.hasUI);
+		forget(ctx);
+		decision = undefined;
+		compactionTrigger = undefined;
+		expiryCompaction = false;
+		interactive = ctx.hasUI;
+		unbindRetention?.();
+		unbindRetention = bindRetention(ctx.modelRegistry, {
+			sessionId: () => ctx.sessionManager.getSessionId(),
+			retention: (model) => enabled(model) ? retention() : undefined,
+		});
 		startTimer(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
 	pi.on("agent_settled", (_event, ctx) => startTimer(ctx));
 	pi.on("session_compact", (event, ctx) => {
+		if (!enabled(ctx.model) && !decision) return forget(ctx);
 		const entry = event.compactionEntry;
 		const result = trace(ctx, {
 			event: "result",
@@ -254,6 +256,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		forget(ctx);
 	});
 	pi.on("session_compact_failed", (event, ctx) => {
+		if (!enabled(ctx.model) && !decision) return;
 		const failed = trace(ctx, { event: "failed", trigger: compactionTrigger ?? event.reason, aborted: event.aborted, error: event.errorMessage });
 		if (decision) showCard(decision.outcome === "cancelled" && event.aborted ? [decision] : [decision, failed]);
 		decision = undefined;
@@ -264,9 +267,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		forget(ctx);
 		startTimer(ctx);
 	});
-	pi.on("session_shutdown", (_event, ctx) => stopTimer(ctx));
+	pi.on("session_shutdown", (_event, ctx) => {
+		forget(ctx);
+		unbindRetention?.();
+		unbindRetention = undefined;
+	});
 
 	const checkCachedPath = (entries: SessionEntry[], model: Model<Api> | undefined): CachedPath | { reason: string } => {
+		if (!enabled(model)) return { reason: "cached compaction is off for this model; use /cached-compaction on" };
 		const request = captured;
 		if (!request) return { reason: "no request since the session started or compacted, or since the model or branch changed" };
 		if (model?.provider !== request.model.provider || model.id !== request.model.id) return { reason: "the model changed since the last request" };
@@ -278,13 +286,14 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		}
 		const trailing = trailingMessages(entries, request.transcript);
 		if ("reason" in trailing) return { reason: `the conversation changed since the last request: ${trailing.reason}` };
-		const cache = cacheState(request.model, entries);
+		const cache = cacheState(request.model, entries, retention());
 		if (!cache.cached) return { reason: "the last request did not use the prompt cache" };
 		if (cache.expiresAt !== undefined && Date.now() >= cache.expiresAt) return { reason: "the prompt cache has expired" };
 		return { request, prefix, trailing: trailing.messages, cache };
 	};
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		if (!enabled(ctx.model)) return;
 		const fromExpiry = expiryCompaction;
 		const trigger: Trigger = fromExpiry ? "expiry" : event.reason;
 		compactionTrigger = trigger;
@@ -333,7 +342,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const controller = new AbortController();
 		const disableTools = prefix !== undefined && isOpenAiResponses(request.model);
 		const cacheNeutral = new Set(disableTools ? ["tool_choice"] : []);
-		const sharedKey = prefix ? sharedPrefixKey(request.model, ctx.cwd) : undefined;
+		const sharedKey = prefix ? sharedPrefixKey(request.model, ctx.cwd, retention()) : undefined;
 		const requestInfo = { thinking: thinkingLevel, bridgeFork: prefix === undefined, toolChoiceNone: disableTools, sharedPrefix: false };
 		record.request = requestInfo;
 		const started = Date.now();
@@ -345,6 +354,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
 				maxTokens: Math.min(Math.floor(0.8 * preparation.settings.reserveTokens), request.model.maxTokens > 0 ? request.model.maxTokens : Infinity),
 				sessionId: ctx.sessionManager.getSessionId(),
+				cacheRetention: retention(),
 				signal: AbortSignal.any([event.signal, controller.signal]),
 				...(disableTools ? { toolChoice: "none" as const } : {}),
 				...(prefix
@@ -407,8 +417,28 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("cached-compaction", {
-		description: "Show the prompt cache state and this session's compaction log; `cache-flag` turns on OpenAI's cache options for GPT on opencode-go",
+		description: "Cached compaction: status, toggle/on/off for this model, cache-flag",
+		getArgumentCompletions: (prefix) => {
+			const options = ["toggle", "on", "off", "status", "cache-flag"];
+			const matches = options.filter((option) => option.startsWith(prefix));
+			return matches.length ? matches.map((value) => ({ value, label: value })) : null;
+		},
 		handler: async (args, ctx) => {
+			const action = args.trim();
+			if (["toggle", "on", "off"].includes(action)) {
+				if (!ctx.model) return ctx.ui.notify("No model selected.", "warning");
+				const targetModel = ctx.model;
+				if (!ctx.isIdle()) return ctx.ui.notify("Wait for the current run or compaction to finish before changing cached compaction settings.", "warning");
+				try {
+					config = saveModelConfig(targetModel, (current) => ({ enabled: action === "toggle" ? !current.enabled : action === "on" }));
+				} catch (error) {
+					return ctx.ui.notify(`Could not save cached compaction settings: ${error instanceof Error ? error.message : String(error)}`, "error");
+				}
+				forget(ctx);
+				const saved = modelConfig(config, targetModel);
+				return ctx.ui.notify(`${modelKey(targetModel)}: cached compaction ${saved.enabled ? "on" : "off"}. Saved to ${join(getAgentDir(), "settings.json")}. ${saved.enabled ? "Send a normal turn to establish a fresh captured prefix." : "Pi's normal compaction is unchanged."}`, "info");
+			}
+			if (action && !["status", "cache-flag"].includes(action)) return ctx.ui.notify("Usage: /cached-compaction [status|toggle|on|off|cache-flag]", "warning");
 			const flagless = ctx.modelRegistry.getAll().filter((m) => m.provider === "opencode-go" && m.api === "openai-responses" &&
 				!("supportsExplicitPromptCacheMode" in (m.compat ?? {})) && hasExplicitPromptCache(ctx.modelRegistry.find("openai", m.id) ?? m)).map((m) => m.id);
 			if (args.trim() === "cache-flag") {
@@ -432,7 +462,8 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			}
 			const entries = ctx.sessionManager.getBranch();
 			const model = ctx.model;
-			const state = model && cacheState(model, entries);
+			const state = model && cacheState(model, entries, enabled(model) ? retention() : process.env.PI_CACHE_RETENTION ?? "short");
+			const settings = modelConfig(config, model);
 			let cache = "lifetime unknown, so no countdown";
 			if (model?.provider === "opencode-go" && flagless.includes(model.id)) cache += "; run /cached-compaction cache-flag to get one";
 			if (state?.lifetime) {
@@ -458,9 +489,10 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 			ctx.ui.notify(
 				[
 					`pi-cached-compaction · ${model ? `${model.provider}/${model.id}` : "no model"}`,
+					`enabled for this model: ${settings.enabled ? "yes" : "no"}`,
 					`cache: ${cache}`,
 					`next compaction: ${next}`,
-					`before expiry: ${config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context` : "off"} · retention ${model?.api === BRIDGE_API ? "set by Claude Code" : (process.env.PI_CACHE_RETENTION ?? "short")}`,
+					`before expiry: ${settings.enabled && config.compactBeforeExpiry ? `on, from ${formatTokens(config.minContextTokens)} tokens of context` : "off"} · retention ${!settings.enabled ? "unchanged" : model?.api === BRIDGE_API ? "set by Claude Code" : retention()}`,
 					`log: ${TRACE_PATH_LABEL}`,
 					"",
 					...log,

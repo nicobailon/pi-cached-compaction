@@ -43,6 +43,13 @@ test("the lifetime is the tier the latest write reported, the model's figure for
 	assert.deepEqual(lifetime(gpt, [reply("a", 1, { cacheRead: 500 })]), { ms: 1_800_000, source: "OpenAI's minimum" });
 });
 
+test("a session-scoped retention tier selects the lifetime without changing the environment", () => {
+	const declared = { ...claude, promptCache: { short: 60, long: 7200 } } as Model<Api>;
+	const entries = [reply("a", 1000, { cacheRead: 500 })];
+	assert.equal(cacheState(declared, entries, "short").expiresAt, 61_000);
+	assert.equal(cacheState(declared, entries, "long").expiresAt, 7_201_000);
+});
+
 test("Kimi K3 on Moonshot's API caches for 5 minutes, or 1 hour when Pi asks for the longer cache", () => {
 	const lifetime = (model: object) => cacheState(model as Model<Api>, [reply("a", 1, { cacheRead: 500 })]).lifetime;
 	const kimi = { provider: "moonshotai", id: "kimi-k3", api: "openai-completions", baseUrl: "https://api.moonshot.ai/v1" };

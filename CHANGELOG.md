@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- Persistent, exact `provider/modelId` opt-ins under `cachedCompaction.models`, with `/cached-compaction on`, `off`, and `toggle` for the current model.
+
+### Changed
+- Cached compaction is now **off for unlisted models**, including countdowns, expiry compaction, request changes, and new compaction cards/logs.
+- Cache retention is injected per enabled model/session instead of mutating the process-wide `PI_CACHE_RETENTION` environment variable.
+
 ## [0.2.0] - 2026-10-23
 
 ### Highlights

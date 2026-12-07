@@ -45,7 +45,9 @@ Before sending, the extension checks that the request repeats your last one byte
 pi install npm:pi-cached-compaction
 ```
 
-Then run `/reload`. It needs Pi 0.87.0 or newer, and everything is on by default.
+Then run `/reload`. This version is **opt-in per model**: select the model you want, then run `/cached-compaction on` (or `/cached-compaction toggle`). Unlisted models use Pi's ordinary compaction and receive no cache-retention or payload changes from this extension. Send a normal turn after enabling to establish a captured prefix.
+
+Pi 1.3.0 or newer is recommended for session-scoped cache retention. Unlike the original release, installing this version alone does not enable cached compaction for any model.
 
 ## What you'll see
 
@@ -73,7 +75,8 @@ jq -c 'select(.event == "compact") | {at, trigger, outcome, reason, cacheRead: .
 
 | Want | Do |
 |---|---|
-| See the cache now and this session's compactions | `/cached-compaction` |
+| See the cache, model opt-in, and this session's compactions | `/cached-compaction` |
+| Enable/disable cached compaction for the current model | `/cached-compaction on`, `off`, or `toggle` |
 | See why a compaction didn't use the cache | expand its card with ctrl+o |
 | Stop compacting before the cache expires | `"compactBeforeExpiry": false` in [Settings](#settings) |
 | Compact before expiry only on bigger sessions | raise `minContextTokens` |
@@ -84,21 +87,38 @@ jq -c 'select(.event == "compact") | {at, trigger, outcome, reason, cacheRead: .
 
 ## Settings
 
-Add a `cachedCompaction` key to `~/.pi/agent/settings.json`. Project settings files don't apply to this key, and an unknown key is an error.
+Settings live under `cachedCompaction` in `~/.pi/agent/settings.json` (or the agent directory selected by `PI_CODING_AGENT_DIR`). Project settings files don't apply to this key, and unknown keys are errors.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `compactBeforeExpiry` | `true` | compact 20 s before the cache expires, when idle |
+| `models` | `{}` | exact, case-sensitive `provider/modelId` opt-ins; no wildcards |
+| `compactBeforeExpiry` | `true` | for enabled models, compact 20 s before the cache expires, when idle |
 | `minContextTokens` | `140000` | the smallest context worth compacting before expiry |
-| `cacheRetention` | `"long"` | ask for the longer cache in interactive sessions (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
+| `cacheRetention` | `"long"` | for enabled models only, ask for longer cache in interactive sessions (2× writes on Anthropic and Kimi); `"short"` keeps Pi's default |
+
+Each `models` entry accepts an `enabled` boolean, defaulting to `true` for listed models. Set it to `false` to disable that model. Unlisted models are always disabled.
+
+Example for a local model (replace the key with its exact provider/model ID):
 
 ```json
 {
   "cachedCompaction": {
-    "compactBeforeExpiry": false
+    "compactBeforeExpiry": false,
+    "cacheRetention": "short",
+    "models": {
+      "local/qwen4-35b-a3b": {
+        "enabled": true
+      }
+    }
   }
 }
 ```
+
+`/cached-compaction toggle`, `on`, and `off` save the current model's choice immediately, preserving other models and unrelated settings. Changes clear the captured request, so send a normal turn before compacting. Other already-running Pi windows need `/reload` to pick up saved changes; settings survive restarts. Hand edits also require `/reload`.
+
+Summaries use the session's current thinking level. There is no separate summary-thinking setting or reasoning-effort exception: changing thinking since the last request can invalidate the prefix and cause fallback to Pi's compaction.
+
+For local engines with unknown eviction behavior, start with `compactBeforeExpiry: false`, as above. Cached manual/normal automatic compaction still works when the last response reports cache usage.
 
 ## Compacting before the cache expires
 
@@ -113,7 +133,7 @@ Otherwise it does nothing and the cache cools. Models without a [countdown](#wha
 
 The threshold is in tokens rather than percent because rewriting an expired cache costs in proportion to its size, and on 1M-token models a percentage would almost never trigger.
 
-**The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension asks for the longer one (`PI_CACHE_RETENTION=long`) unless you've set that variable yourself. That's 1 hour instead of 5 minutes on Anthropic and Kimi K3, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free: writing a 1-hour cache costs 2× the input price, instead of 1.25× on Anthropic and 1× on Kimi, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. The choice is made once per session, because moving a cache up a tier means writing all of it again.
+**The longer cache.** A 5-minute cache expires during most breaks, so in interactive sessions the extension asks for the longer one on enabled models unless you've set `PI_CACHE_RETENTION` yourself. That's 1 hour instead of 5 minutes on Anthropic and Kimi K3, and a 12-hour shared system prompt on GPT-5.6 and later (see [Providers](#providers)). It isn't free: writing a 1-hour cache costs 2× the input price, instead of 1.25× on Anthropic and 1× on Kimi, though reads cost the same. Headless runs (`pi -p`, JSON mode, subagent processes) keep the short cache, since nobody pauses there. Retention is passed as a request option only for opted-in models and the owning session; new overrides never use the process-wide `PI_CACHE_RETENTION`. On reload from v0.2.0, an old override is cleared only when its extension ownership marker matches; external settings are preserved. Enabling or disabling a model can change its requested tier on the next turn, which can require a cache rewrite. On Pi versions without the runtime hook, normal requests, summaries, and expiry checks all use Pi's own retention policy.
 
 ## Providers
 
@@ -182,7 +202,7 @@ Where the two cost about the same, the difference is in what the summary was wri
 
 ## How it works
 
-`/compact`, Pi's automatic compaction, and compacting before expiry all go through the same checks. The cached path is taken only when all four hold:
+For opted-in models, `/compact`, Pi's automatic compaction, and compacting before expiry all go through the same checks. Disabled models bypass these hooks, including tracing, cards, and countdowns. The cached path is taken only when all four hold:
 
 1. Same model as the last request, and the conversation only grew since then. New messages and extension notices are fine. Edits, `/tree`, a model switch, or a context overflow are not.
 2. The last request used the cache, and the cache hasn't expired.
