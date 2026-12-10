@@ -4,7 +4,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, normalizeContext, type Model } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache, type Payload } from "../cached-request.ts";
+import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
 const userBlocks = (text: string, timestamp: number) => ({ role: "user", content: [{ type: "text", text }], timestamp }) as AgentMessage;
@@ -73,7 +73,7 @@ test("a changed message or request field is reported with the text around the ch
 	assert.deepEqual(summaryPayload("not a payload", prefix, undefined, none), { reason: "the provider payload is not an object", sharedPrefix: false });
 });
 
-test("a summary request that declares tools the agent's request left out is reported as a changed \"tools\" field", async () => {
+test("tool declarations Pi left out of the agent's request are left out of the summary request, which otherwise reports a changed \"tools\" field", async () => {
 	const conversation = (head: object, toolChange: object) =>
 		[
 			{ role: "system", content: "You are Pi.", ...head, timestamp: 1 },
@@ -91,6 +91,10 @@ test("a summary request that declares tools the agent's request left out is repo
 	const prefix = { payload: await anthropicPayload(sentByPi), key: "messages" };
 	const rebuilt = await anthropicPayload([...shownToExtensions, userBlocks("summarize", 7)]);
 	assert.equal(reason(summaryPayload(rebuilt, prefix, undefined, none)), 'request field "tools" differs');
+
+	const asSent = withoutHiddenDeclarations(shownToExtensions, new Set(["web_search", "fetch_content"]));
+	const summary = await anthropicPayload([...asSent, userBlocks("summarize", 7)]);
+	assert.deepEqual(summaryPayload(summary, prefix, undefined, none), { payload: summary, sharedPrefix: false });
 });
 
 test("trailing messages are the branch entries after the captured transcript", () => {
