@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Sessions where a tool hides other tools' declarations** — A tool's `prepareLoadout` hook can hide declarations from the model, as Pi's `codemode` does in `"mode": "only"`. Pi drops them from each request after `context_with_system` has run, so in such a session compaction before expiry was cancelled and every other compaction fell back to Pi's, with `request field "tools" differs` or `message N differs`. The summary request now leaves out the declarations that were hidden when the run started.
+
 ## [0.2.0] - 2026-10-23
 
 ### Highlights

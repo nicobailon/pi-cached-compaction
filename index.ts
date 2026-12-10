@@ -16,6 +16,7 @@ import {
 	summaryPayload,
 	trailingMessages,
 	withKimiLongCache,
+	withoutHiddenDeclarations,
 	withSharedPrefixCache,
 	type CachedPrefix,
 	type Payload,
@@ -94,6 +95,7 @@ function applyRetention(preferLong: boolean, interactive: boolean): void {
 export default function cachedCompaction(pi: ExtensionAPI) {
 	const config = loadConfig();
 
+	let hiddenTools: ReadonlySet<string> = new Set();
 	let pendingTranscript: AgentMessage[] | undefined;
 	let captured: CapturedRequest | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
@@ -211,8 +213,11 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		tick();
 	};
 
+	pi.on("before_agent_start", (event) => {
+		hiddenTools = new Set(event.systemPromptOptions.hiddenTools);
+	});
 	pi.on("context_with_system", (event) => {
-		pendingTranscript = [...event.messages];
+		pendingTranscript = withoutHiddenDeclarations([...event.messages], hiddenTools);
 	});
 	pi.on("before_provider_request", (event, ctx) => {
 		const transcript = pendingTranscript;

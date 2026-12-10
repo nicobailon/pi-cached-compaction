@@ -1,13 +1,42 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
-import { checkpointSummary, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
+import { fauxAssistantMessage, normalizeContext, type Model } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { checkpointSummary, isPlainObject, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withoutHiddenDeclarations, withSharedPrefixCache, type Payload } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
+const userBlocks = (text: string, timestamp: number) => ({ role: "user", content: [{ type: "text", text }], timestamp }) as AgentMessage;
 const entry = (id: string, message: AgentMessage) => ({ type: "message", id, parentId: null, timestamp: "", message }) as SessionEntry;
 const none = new Set<string>();
 const reason = (result: ReturnType<typeof summaryPayload>) => ("reason" in result ? result.reason : undefined);
+const declares = (...names: string[]) => names.map((name) => ({ name, description: `${name} tool`, parameters: { type: "object", properties: {} } }));
+
+const anthropicModel: Model<"anthropic-messages"> = {
+	id: "claude-haiku-5-5",
+	name: "Claude Haiku 5.5",
+	api: "anthropic-messages",
+	provider: "anthropic",
+	baseUrl: "http://127.0.0.1:9",
+	reasoning: false,
+	input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 200_000,
+	maxTokens: 8_192,
+	compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+};
+
+async function anthropicPayload(messages: AgentMessage[]): Promise<Payload> {
+	let payload: unknown;
+	const stopBeforeSending = (params: unknown) => {
+		payload = params;
+		throw new Error("stop before sending");
+	};
+	await streamSimple(anthropicModel, normalizeContext({ messages: convertToLlm(messages) }), { apiKey: "test", onPayload: stopBeforeSending }).result();
+	assert.ok(isPlainObject(payload));
+	return payload;
+}
 
 test("a summary request that only appends turns and moves the cache breakpoint is sent as Pi built it", () => {
 	const captured = {
@@ -42,6 +71,30 @@ test("a changed message or request field is reported with the text around the ch
 		{ reason: 'request field "model" differs', captured: '"m"', rebuilt: '"other"', sharedPrefix: false },
 	);
 	assert.deepEqual(summaryPayload("not a payload", prefix, undefined, none), { reason: "the provider payload is not an object", sharedPrefix: false });
+});
+
+test("tool declarations Pi left out of the agent's request are left out of the summary request, which otherwise reports a changed \"tools\" field", async () => {
+	const conversation = (head: object, toolChange: object) =>
+		[
+			{ role: "system", content: "You are Pi.", ...head, timestamp: 1 },
+			userBlocks("hi", 2),
+			{ role: "system", content: "", ...toolChange, timestamp: 3 },
+			userBlocks("more", 4),
+			fauxAssistantMessage("ok", { timestamp: 5 }),
+			userBlocks("again", 6),
+		] as AgentMessage[];
+	const sentByPi = conversation({ toolsAdded: declares("read") }, {});
+	const shownToExtensions = conversation(
+		{ toolsAdded: declares("read", "web_search") },
+		{ toolsAdded: declares("fetch_content"), toolsRemoved: declares("web_search") },
+	);
+	const prefix = { payload: await anthropicPayload(sentByPi), key: "messages" };
+	const rebuilt = await anthropicPayload([...shownToExtensions, userBlocks("summarize", 7)]);
+	assert.equal(reason(summaryPayload(rebuilt, prefix, undefined, none)), 'request field "tools" differs');
+
+	const asSent = withoutHiddenDeclarations(shownToExtensions, new Set(["web_search", "fetch_content"]));
+	const summary = await anthropicPayload([...asSent, userBlocks("summarize", 7)]);
+	assert.deepEqual(summaryPayload(summary, prefix, undefined, none), { payload: summary, sharedPrefix: false });
 });
 
 test("trailing messages are the branch entries after the captured transcript", () => {

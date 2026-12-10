@@ -62,6 +62,18 @@ export function trailingMessages(entries: SessionEntry[], transcript: AgentMessa
 	return { messages };
 }
 
+// Pi drops the declarations a `prepareLoadout` hook hides from each request, after `context_with_system` has run.
+export function withoutHiddenDeclarations(messages: AgentMessage[], hidden: ReadonlySet<string>): AgentMessage[] {
+	if (hidden.size === 0) return messages;
+	return messages.map((message) => {
+		if (message.role !== "system" || (!message.toolsAdded && !message.toolsRemoved)) return message;
+		const { toolsAdded, toolsRemoved, ...rest } = message;
+		const added = toolsAdded?.filter((tool) => !hidden.has(tool.name)) ?? [];
+		const removed = toolsRemoved?.filter((tool) => !hidden.has(tool.name)) ?? [];
+		return { ...rest, ...(added.length > 0 ? { toolsAdded: added } : {}), ...(removed.length > 0 ? { toolsRemoved: removed } : {}) };
+	});
+}
+
 function canonical(value: unknown): string {
 	// Pi moves the cache breakpoint to the newest message on every request.
 	return JSON.stringify(value, (key, field) => (key === "cache_control" ? undefined : field)) ?? "undefined";
